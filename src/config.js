@@ -56,6 +56,10 @@ export function firetvTarget() {
 export function saveSettings(patch) {
   const next = { ...loadSettings(), ...patch };
   fs.mkdirSync(dataDir, { recursive: true });
-  fs.writeFileSync(settingsPath, JSON.stringify(next, null, 2));
+  // Atomique (cf. devices.js) : un settings.json tronqué repartirait aux
+  // défauts en silence, y compris l'hôte de migration legacy.
+  const tmp = `${settingsPath}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2));
+  fs.renameSync(tmp, settingsPath);
   return next;
 }

@@ -178,6 +178,10 @@ export class FireTVController {
     const target = this.target;
     return withLock(async () => {
       if (gen !== this._gen) return { adb: 'inconnu', online: false };
+      // « Connecter » doit tout réparer : on oublie aussi la commande volume
+      // mémorisée, sinon un 'none' hérité d'un incident garderait l'appareil
+      // privé de mute absolu jusqu'au redémarrage du serveur.
+      forgetVolumeCmd(target);
       await adbUnlocked(['disconnect', target]).catch(() => {});
       const state = await recoverTarget(target);
       if (gen !== this._gen) return { adb: 'inconnu', online: false };

@@ -26,6 +26,7 @@ import { config } from './config.js';
 import { KEYS } from './keys.js';
 import {
   withLock,
+  adbUnlocked,
   recoverTarget,
   readVolume,
   writeVolume,
@@ -42,6 +43,14 @@ const PAIRING_PORT = 6467;
 const REMOTE_PORT = 6466;
 const EVENT_WAIT = 1200;
 const DEFAULT_UNMUTE_PCT = 0.4;
+// Délai au-delà duquel une tentative de connexion est considérée perdue.
+// La lib peut laisser la promesse de start() en suspens à JAMAIS (elle détruit
+// sa socket puis relance en interne une nouvelle promesse) ; sans garde,
+// `connecting` resterait vrai et plus aucune reconnexion ne serait programmée.
+const START_TIMEOUT = 20000;
+// Abandon d'un pairing resté en plan (TV éteinte, dialogue expiré) : sans lui,
+// status.pairing ne redescend jamais et l'UI reste bloquée sur la saisie du PIN.
+const PAIRING_TIMEOUT = 180000;
 
 export class AndroidTVController {
   constructor(device) {
@@ -58,6 +67,8 @@ export class AndroidTVController {
     this._volumeWaiters = [];
     this._savedLevel = this._loadLevel();
     this._stopped = false;
+    this._polling = false;      // sonde adb en cours (garde de réentrance)
+    this._pairingSince = 0;     // début du pairing en attente de PIN
 
     this.status = {
       online: false,
@@ -162,17 +173,58 @@ export class AndroidTVController {
     this._wire(remote, gen);
 
     try {
-      const started = await remote.start();
+      const started = await this._startWithTimeout(remote);
       if (gen !== this._gen) { try { remote.stop(); } catch { /* ignore */ } return; }
       this._guardInternal(remote);
       this.connecting = false;
       if (!started) this._scheduleReconnect();
     } catch (err) {
-      if (gen !== this._gen) return;
+      if (err?.code === 'START_TIMEOUT') {
+        // La promesse de start() ne se réglera peut-être jamais : on invalide
+        // cette instance (génération + stop) pour que ses continuations et ses
+        // événements tardifs soient ignorés, puis on repart proprement.
+        this._gen++;
+        try { remote.stop(); } catch { /* ignore */ }
+        if (this.remote === remote) this.remote = null;
+        this.status.pairing = false;
+      } else if (gen !== this._gen) {
+        return;
+      }
       this.connecting = false;
       console.error(`[${this.device.name}] connect a échoué :`, err?.message || err);
       this._scheduleReconnect();
     }
+  }
+
+  // Course entre start() et un délai. On ne coupe JAMAIS pendant un pairing en
+  // cours : l'utilisateur est peut-être en train de lire le code sur la TV.
+  _startWithTimeout(remote) {
+    const started = remote.start();
+    // Si start() rejette APRÈS la fin de la course, ce rejet serait « non
+    // géré » — ce qui termine le processus sous Node 22.
+    started.catch(() => {});
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      const finish = (fn) => (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(value);
+      };
+      const arm = () => {
+        timer = setTimeout(() => {
+          if (settled) return;
+          if (this.status.pairing) return arm(); // PIN en cours de saisie
+          settled = true;
+          const err = new Error('délai de connexion dépassé');
+          err.code = 'START_TIMEOUT';
+          reject(err);
+        }, START_TIMEOUT);
+      };
+      arm();
+      started.then(finish(resolve), finish(reject));
+    });
   }
 
   _wire(remote, gen) {
@@ -181,6 +233,7 @@ export class AndroidTVController {
     remote.on('secret', () => {
       if (!fresh()) return;
       this.status.pairing = true;
+      this._pairingSince = Date.now();
       console.log(`[${this.device.name}] En attente du code PIN…`);
     });
 
@@ -269,6 +322,7 @@ export class AndroidTVController {
 
   _probe() {
     if (this._stopped) return;
+    this._expirePairing();
     const gen = this._gen;
     const sock = net.connect({ host: this.device.host, port: REMOTE_PORT });
     let done = false;
@@ -294,33 +348,55 @@ export class AndroidTVController {
     this._sidecarPoll(gen);
   }
 
+  // Abandonne un pairing resté en plan (TV éteinte, dialogue expiré) : sinon
+  // status.pairing resterait vrai à vie et l'UI bloquerait sur la saisie du PIN.
+  _expirePairing() {
+    if (!this.status.pairing || !this._pairingSince) return;
+    if (Date.now() - this._pairingSince < PAIRING_TIMEOUT) return;
+    console.warn(`[${this.device.name}] Pairing abandonné (pas de code saisi).`);
+    this.status.pairing = false;
+    this._pairingSince = 0;
+    this._recreate();
+  }
+
   // Canal adb : vérité terrain volume/mute/éveil (best-effort).
+  //
+  // Garde de réentrance obligatoire : la sonde est appelée toutes les 5 s alors
+  // qu'un cycle sous verrou peut durer bien plus (récupération d'une TV
+  // injoignable). Sans elle, les fermetures s'empilent sans borne dans la file
+  // du verrou et retardent d'autant les actions de l'utilisateur.
   async _sidecarPoll(gen) {
+    if (this._polling) return;
+    this._polling = true;
     const target = this.adbTarget;
-    await withLock(async () => {
-      if (gen !== this._gen) return;
-      const state = await recoverTarget(target);
-      if (gen !== this._gen) return;
-      this.status.adb = state;
-      if (state !== 'device') return;
-      const vol = await readVolume(target);
-      if (gen !== this._gen) return;
-      if (vol) {
-        this.status.muteSource = 'volume';
-        this.status.volume = Math.round((vol.level / vol.max) * 100);
-        this.status.muted = vol.level === 0;
-        if (vol.level > 0) this._saveLevel(vol.level);
-      } else {
-        const real = await readMuteUnlocked(target);
+    try {
+      await withLock(async () => {
         if (gen !== this._gen) return;
-        if (real !== null) {
-          this.status.muteSource = 'device';
-          this.status.muted = real;
+        const state = await recoverTarget(target);
+        if (gen !== this._gen) return;
+        this.status.adb = state;
+        if (state !== 'device') return;
+        const vol = await readVolume(target);
+        if (gen !== this._gen) return;
+        if (vol) {
+          this.status.muteSource = 'volume';
+          this.status.volume = Math.round((vol.level / vol.max) * 100);
+          this.status.muted = vol.level === 0;
+          if (vol.level > 0) this._saveLevel(vol.level);
+        } else {
+          const real = await readMuteUnlocked(target);
+          if (gen !== this._gen) return;
+          if (real !== null) {
+            this.status.muteSource = 'device';
+            this.status.muted = real;
+          }
         }
-      }
-      this.status.awake = await isAwakeUnlocked(target);
-      this.status.online = true;
-    }).catch(() => { /* best-effort */ });
+        this.status.awake = await isAwakeUnlocked(target);
+        this.status.online = true;
+      });
+    } catch { /* best-effort */ } finally {
+      this._polling = false;
+    }
   }
 
   // Reconnexion adb à la demande (bouton « Connecter »).
@@ -328,11 +404,16 @@ export class AndroidTVController {
     const gen = this._gen;
     const target = this.adbTarget;
     return withLock(async () => {
-      if (gen !== this._gen) return { adb: 'inconnu' };
+      if (gen !== this._gen) return { adb: 'inconnu', online: this.status.online };
+      // Même geste curatif que la Fire TV : reset complet (un `connect` sur une
+      // session à moitié morte est un no-op) et oubli de la commande volume
+      // mémorisée, pour que le bouton « Connecter » répare vraiment tout.
+      forgetVolumeCmd(target);
+      await adbUnlocked(['disconnect', target]).catch(() => {});
       const state = await recoverTarget(target);
-      if (gen !== this._gen) return { adb: 'inconnu' };
+      if (gen !== this._gen) return { adb: 'inconnu', online: this.status.online };
       this.status.adb = state;
-      return { adb: state };
+      return { adb: state, online: this.status.online };
     });
   }
 

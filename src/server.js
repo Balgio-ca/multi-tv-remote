@@ -23,8 +23,17 @@ import { supportedTypes } from './drivers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const manager = new DeviceManager();
-manager.start();
+// Un registre illisible fait LEVER le constructeur (cf. devices.js) : mieux
+// vaut refuser de démarrer avec un message clair que repartir en silence sans
+// aucune TV, ce que l'utilisateur ne remarquerait qu'après avoir tout re-saisi.
+let manager;
+try {
+  manager = new DeviceManager();
+  manager.start();
+} catch (err) {
+  console.error(`[deck] Démarrage impossible : ${err?.message || err}`);
+  process.exit(1);
+}
 
 const app = express();
 app.use(express.json());
@@ -79,8 +88,15 @@ app.post('/api/device/:id/key/:key', async (req, res) => {
 app.post('/api/device/:id/connect', async (req, res) => {
   const controller = manager.get(req.params.id);
   if (!controller) return res.status(404).json({ error: `Appareil inconnu: ${req.params.id}` });
-  const result = await controller.connectAdb();
-  res.json({ ok: result.adb === 'device', ...result });
+  // Express 4 ne rattrape PAS les rejets d'un handler async : sans ce try, un
+  // pilote qui rejette (le contrat l'autorise) tuerait le processus entier,
+  // donc toutes les TV. Même enveloppe que la route /key.
+  try {
+    const result = await controller.connectAdb();
+    res.json({ ok: result?.adb === 'device', ...result });
+  } catch (err) {
+    res.status(502).json({ error: err?.message || String(err) });
+  }
 });
 
 // Code PIN de pairing : POST /api/device/:id/pin { pin }
@@ -222,6 +238,13 @@ app.get('/manifest.webmanifest', (req, res) => {
     background_color: '#0a0b0d',
     theme_color: '#0a0b0d',
     orientation: 'portrait',
+    // PNG requis pour l'installation Android (maskable) et généré par
+    // extras/make-icons.mjs ; le SVG sert partout ailleurs.
+    icons: [
+      { src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
+      { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' },
+      { src: '/icon-180.png', sizes: '180x180', type: 'image/png', purpose: 'any' },
+    ],
   });
 });
 

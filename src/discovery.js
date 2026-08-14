@@ -11,7 +11,7 @@
 
 import net from 'node:net';
 import os from 'node:os';
-import { execFile } from 'node:child_process';
+import { withLock, adbUnlocked } from './adb.js';
 import { probeMap } from './catalog.js';
 
 const PROBE_TIMEOUT = 450;   // ms par hôte/port
@@ -72,16 +72,23 @@ async function pool(tasks, limit) {
 }
 
 // Essaie de nommer un appareil adb (best-effort, jamais bloquant).
+//
+// DANS le verrou global : ces commandes visent des hôtes déjà enregistrés
+// (le scan balaye leurs /24), donc un scan lancé pendant un solo frapperait
+// le serveur adb en parallèle des pilotes — exactement ce qui fait décrocher
+// la session TCP des TV et qui a motivé le verrou unique.
 function adbModel(target) {
-  return new Promise((resolve) => {
-    execFile('adb', ['connect', target], { timeout: 2500 }, () => {
-      execFile(
-        'adb',
+  return withLock(async () => {
+    await adbUnlocked(['connect', target], { timeout: 2500 }).catch(() => {});
+    try {
+      const out = await adbUnlocked(
         ['-s', target, 'shell', 'getprop', 'ro.product.model'],
         { timeout: 2500 },
-        (err, stdout) => resolve(err ? null : String(stdout).trim() || null),
       );
-    });
+      return String(out).trim() || null;
+    } catch {
+      return null;
+    }
   });
 }
 

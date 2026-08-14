@@ -27,18 +27,43 @@ function filePath() {
   return path.join(config.dataDir, DEVICES_FILE);
 }
 
+// Lit le registre. Renvoie null si le fichier est ABSENT (premier démarrage
+// → migration), et LÈVE si le fichier existe mais est illisible.
+//
+// Cette distinction est vitale : confondre les deux ferait repartir le serveur
+// avec un registre vide, indistinguable d'une première installation — toutes
+// les TV, pièces et scènes associées disparaîtraient en silence, et le premier
+// ajout écraserait le fichier corrompu, détruisant la preuve.
 function readFile() {
+  let raw;
   try {
-    const raw = JSON.parse(fs.readFileSync(filePath(), 'utf8'));
-    return Array.isArray(raw?.devices) ? raw.devices : null;
+    raw = fs.readFileSync(filePath(), 'utf8');
   } catch {
-    return null;
+    return null; // absent
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed?.devices)) throw new Error('clé « devices » absente ou invalide');
+    return parsed.devices;
+  } catch (err) {
+    const backup = `${filePath()}.corrompu-${Date.now()}`;
+    try { fs.copyFileSync(filePath(), backup); } catch { /* best-effort */ }
+    throw new Error(
+      `Registre d'appareils illisible (${filePath()}) : ${err.message}. `
+      + `Une copie a été conservée dans ${backup}. `
+      + 'Répare ce fichier ou supprime-le (tu repartiras alors de zéro), puis relance.',
+    );
   }
 }
 
 function writeFile(devices) {
   fs.mkdirSync(config.dataDir, { recursive: true });
-  fs.writeFileSync(filePath(), JSON.stringify({ devices }, null, 2));
+  // Écriture ATOMIQUE (fichier temporaire puis rename, sur le même volume) :
+  // une écriture directe tronque le fichier avant de le remplir, donc un crash
+  // ou un disque plein en plein milieu laisserait un registre illisible.
+  const tmp = `${filePath()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ devices }, null, 2));
+  fs.renameSync(tmp, filePath());
 }
 
 export function newId() {

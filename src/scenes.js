@@ -40,7 +40,11 @@ export function loadCustomScenes() {
 
 function saveCustomScenes(scenes) {
   fs.mkdirSync(config.dataDir, { recursive: true });
-  fs.writeFileSync(filePath(), JSON.stringify({ scenes }, null, 2));
+  // Atomique, comme le registre : un JSON tronqué ferait disparaître toutes
+  // les scènes personnalisées au redémarrage (loadCustomScenes replie sur []).
+  const tmp = `${filePath()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ scenes }, null, 2));
+  fs.renameSync(tmp, filePath());
 }
 
 // Valide une scène personnalisée (messages en français).

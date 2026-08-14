@@ -137,6 +137,11 @@ export async function readVolume(target) {
   const cached = volCmdCache.get(target);
   const order = cached && cached !== 'none' ? [cached] : ['cmd', 'media'];
   if (cached === 'none') return null;
+  // Une commande qui RÉPOND sans être comprise prouve que ce build ne la
+  // supporte pas ; une commande qui ÉCHOUE (timeout, TV en train de s'endormir,
+  // session adb tombée) ne prouve rien. Graver 'none' sur ce second cas
+  // désactiverait le mute absolu — le mode idéal — jusqu'au redémarrage.
+  let transportError = false;
   for (const kind of order) {
     try {
       const out = await adbUnlocked(['-s', target, ...VOL_CMDS[kind].get], { timeout: 4000 });
@@ -145,9 +150,11 @@ export async function readVolume(target) {
         volCmdCache.set(target, kind);
         return vol;
       }
-    } catch { /* essaie la suivante */ }
+    } catch {
+      transportError = true;
+    }
   }
-  if (!cached) volCmdCache.set(target, 'none');
+  if (!cached && !transportError) volCmdCache.set(target, 'none');
   return null;
 }
 
