@@ -41,7 +41,9 @@ struct ServerSetupView: View {
                 if isSheet { closeRow }
             }
             .padding(.horizontal, 16)
-            .padding(.top, 6)
+            // De quoi passer sous la poignée de glissement quand l'écran est
+            // présenté en feuille ; négligeable quand il est la racine.
+            .padding(.top, 14)
             .padding(.bottom, 32)
             .frame(maxWidth: 620)
             .frame(maxWidth: .infinity)
@@ -51,6 +53,10 @@ struct ServerSetupView: View {
         // Présenté en feuille, cet écran doit garder le fond du produit : le
         // fond système clair trancherait avec le reste de l'app.
         .presentationBackground(Palette.bg)
+        // Cet écran n'a pas de bouton « Annuler » en barre : la poignée est ce
+        // qui dit qu'on peut le refermer d'un glissement (même règle que la
+        // feuille d'appairage, jamais de modale sans sortie visible).
+        .presentationDragIndicator(.visible)
         .task { await beginDiscovery() }
         .onDisappear { discovery.stopBonjour() }
         .onAppear {

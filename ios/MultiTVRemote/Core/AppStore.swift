@@ -1,24 +1,44 @@
 // État de l'application.
 //
-// Le serveur est la vérité : l'app ne devine jamais l'état d'une TV, elle le
+// Le backend est la vérité : l'app ne devine jamais l'état d'une TV, elle le
 // relit. C'est le corollaire direct du mute en boucle fermée (server/CLAUDE.md)
 // — une bascule locale « optimiste » ferait réapparaître les solos inversés que
-// tout le serveur s'emploie à éviter. Chaque action est donc suivie d'une
-// relecture de /api/state, jamais d'une mutation locale.
+// tout le pilotage s'emploie à éviter. Chaque action est donc suivie d'une
+// relecture de l'état complet, jamais d'une mutation locale.
+//
+// Depuis le mode direct (DIRECT-MODE.md), ce magasin ne sait plus QUI exécute :
+// il ne connaît que le protocole `TVBackend`. Le serveur Node et le pilotage
+// natif sont interchangeables, et les écrans ne voient pas la différence.
 
 import Foundation
 import Observation
 import UIKit
 
-/// Où en est la liaison avec le serveur.
+/// Où en est la liaison avec le backend.
 enum ConnectionState: Equatable, Sendable {
     /// Aucune adresse enregistrée : l'app ne peut rien faire tant qu'on n'en a pas.
+    /// N'existe qu'en mode serveur — le mode direct n'a rien à configurer.
     case needsSetup
-    /// Adresse connue, première réponse pas encore arrivée (ou découverte en cours).
+    /// Backend connu, première réponse pas encore arrivée (ou découverte en cours).
     case searching
     case connected
     /// Message déjà rédigé pour l'utilisateur — affichable tel quel.
     case unreachable(String)
+}
+
+/// Qui pilote les TV. Persisté : c'est un choix d'installation, pas une session.
+nonisolated enum ControlMode: String, CaseIterable, Sendable {
+    /// L'app parle aux TV elle-même. Mode principal : rien à installer.
+    case direct
+    /// L'app parle au serveur Node, qui parle aux TV.
+    case server
+
+    var frenchLabel: String {
+        switch self {
+        case .direct: "Pilotage direct"
+        case .server: "Serveur"
+        }
+    }
 }
 
 struct ToastMessage: Identifiable, Equatable, Sendable {
@@ -53,11 +73,17 @@ final class AppStore {
     /// l'appareil fautif) tant que le pairing n'aboutit pas.
     private(set) var dismissedPairings: Set<String> = []
 
-    /// Client prêt à l'emploi pour les écrans qui parlent directement à l'API
-    /// (registre, scènes personnalisées, réglages). `nil` = rien de configuré.
-    private(set) var api: APIClient?
+    /// Client prêt à l'emploi pour les écrans qui gèrent le registre, les scènes
+    /// personnalisées et les réglages. `nil` = rien de configuré (mode serveur
+    /// sans adresse) ; en pilotage direct il est toujours présent.
+    private(set) var api: BackendClient?
 
-    /// Adresse du serveur, persistée dans UserDefaults.
+    /// Mode de pilotage courant, persisté dans UserDefaults. La valeur ici n'est
+    /// qu'un point de départ : `init()` relit le choix enregistré.
+    private(set) var mode: ControlMode = .direct
+
+    /// Adresse du serveur, persistée dans UserDefaults. Conservée même en mode
+    /// direct : revenir au serveur ne doit pas obliger à la ressaisir.
     var serverURL: URL? {
         get { storedServerURL }
         set { apply(serverURL: newValue) }
@@ -66,6 +92,10 @@ final class AppStore {
     // MARK: - Interne
 
     private var storedServerURL: URL?
+
+    /// Qui exécute réellement. Dérivé de `api` pour n'avoir qu'une seule source :
+    /// deux copies finiraient par diverger le jour où l'une est reconstruite.
+    private var backend: (any TVBackend)? { api?.backend }
 
     @ObservationIgnored private let defaults = UserDefaults.standard
     @ObservationIgnored private var pollingTask: Task<Void, Never>?
@@ -77,23 +107,31 @@ final class AppStore {
     @ObservationIgnored private var didLoadStatics = false
     @ObservationIgnored private var loadingStatics = false
 
-    // Les réponses de /api/state peuvent revenir dans le désordre (une relance
-    // après action double le sondage en cours). Sans ce compteur, une réponse
-    // ancienne écraserait la neuve et le VU-mètre repasserait une seconde sur
-    // l'état d'avant l'action.
+    // Les réponses d'état peuvent revenir dans le désordre (une relance après
+    // action double le sondage en cours). Sans ce compteur, une réponse ancienne
+    // écraserait la neuve et le VU-mètre repasserait une seconde sur l'état
+    // d'avant l'action.
     @ObservationIgnored private var requestSeq = 0
     @ObservationIgnored private var appliedSeq = 0
 
     private static let urlDefaultsKey = "serverURL"
+    private static let modeDefaultsKey = "controlMode"
     private static let pollSeconds = 2.5
 
     init() {
         if let saved = defaults.string(forKey: Self.urlDefaultsKey),
            let url = URL(string: saved) {
             storedServerURL = url
-            api = APIClient(baseURL: url)
-            connection = .searching
         }
+        // Première installation : pilotage direct. C'est le mode principal du
+        // produit et il ne demande rien d'autre que l'app — l'écran « installe
+        // Docker sur un NAS » est précisément là qu'on perdait tout le monde.
+        // Une installation qui possède déjà une adresse de serveur est en
+        // revanche une mise à jour : la basculer en direct lui ferait perdre ses
+        // TV sans prévenir, donc on la laisse là où elle était.
+        let saved = defaults.string(forKey: Self.modeDefaultsKey).flatMap(ControlMode.init(rawValue:))
+        mode = saved ?? (storedServerURL == nil ? .direct : .server)
+        rebuildBackend()
     }
 
     // MARK: - Cycle de vie
@@ -108,7 +146,8 @@ final class AppStore {
     }
 
     /// Suspend le sondage. Appelé à la mise en arrière-plan : chaque tour
-    /// réveille la radio Wi-Fi pour rien quand l'écran est éteint.
+    /// réveille la radio Wi-Fi pour rien quand l'écran est éteint. En pilotage
+    /// direct c'est encore plus vrai — iOS coupe de toute façon les sockets.
     func stop() {
         wantsPolling = false
         pollingTask?.cancel()
@@ -116,14 +155,14 @@ final class AppStore {
     }
 
     func refreshNow() async {
-        guard let api else {
+        guard let backend else {
             connection = .needsSetup
             return
         }
         requestSeq += 1
         let seq = requestSeq
         do {
-            let next = try await api.state()
+            let next = try await backend.snapshot()
             guard seq > appliedSeq else { return }
             appliedSeq = seq
             let wasFailing = failures > 0
@@ -146,13 +185,32 @@ final class AppStore {
         }
     }
 
+    // MARK: - Mode de pilotage
+
+    /// Bascule direct ↔ serveur. L'état affiché repart de zéro : les TV du mode
+    /// précédent n'ont aucune raison d'exister dans l'autre (identifiants,
+    /// pièces et appairages sont propres à chaque registre).
+    func switchMode(to next: ControlMode) {
+        guard next != mode else { return }
+        mode = next
+        defaults.set(next.rawValue, forKey: Self.modeDefaultsKey)
+        rebuildAndReset()
+    }
+
+    /// Fabrique du pilotage direct — **seul endroit de l'app qui nomme
+    /// l'implémentation**. Quand la vraie couche (ADB + Remote v2) arrivera,
+    /// c'est cette ligne qui change, et rien d'autre.
+    private func makeDirectBackend() -> any TVBackend {
+        DirectBackend()
+    }
+
     // MARK: - Actions
 
     func fire(_ scene: SceneItem) async {
-        guard let api else { return show("Aucun serveur configuré") }
+        guard let backend else { return show("Aucun serveur configuré") }
         Haptics.tap()
         do {
-            let result = try await api.runScene(id: scene.id)
+            let result = try await backend.runScene(id: scene.id)
             // Best-effort : une TV hors ligne n'annule pas les autres. On liste
             // les erreurs par appareil, telles que le pilote les a rédigées.
             // Rien à signaler = pas de second retour haptique : la réponse
@@ -169,10 +227,10 @@ final class AppStore {
     }
 
     func press(_ device: DeviceState, _ key: RemoteKey) async {
-        guard let api else { return show("Aucun serveur configuré") }
+        guard let backend else { return show("Aucun serveur configuré") }
         Haptics.tap()
         do {
-            try await api.press(device: device.id, key: key)
+            try await backend.press(device: device.id, key: key)
         } catch {
             Haptics.warning()
             show(humanMessage(error))
@@ -181,18 +239,21 @@ final class AppStore {
     }
 
     /// Coupe / rétablit le son. C'est une simple touche : la décision (lire →
-    /// écrire une valeur absolue → vérifier) appartient au serveur, seul
-    /// endroit où elle peut être atomique vis-à-vis du verrou adb.
+    /// écrire une valeur absolue → vérifier) appartient au backend, seul endroit
+    /// où elle peut être atomique vis-à-vis du verrou de l'appareil. L'app ne
+    /// passe surtout pas par `setMuted` avec l'état qu'elle croit connaître :
+    /// il date du dernier sondage, et décider dessus, c'est le TOCTOU que
+    /// server/CLAUDE.md interdit.
     func toggleMute(_ device: DeviceState) async {
         await press(device, .mute)
     }
 
     func connectADB(_ device: DeviceState) async {
-        guard let api else { return show("Aucun serveur configuré") }
+        guard let backend else { return show("Aucun serveur configuré") }
         Haptics.tap()
         show("Connexion…", ok: true)
         do {
-            let result = try await api.connectADB(device: device.id)
+            let result = try await backend.reconnect(device: device.id)
             // Mêmes libellés que la PWA : ce sont des consignes d'action, pas
             // des codes d'état, et l'utilisateur est devant sa TV.
             let labels = [
@@ -213,12 +274,12 @@ final class AppStore {
 
     @discardableResult
     func sendPIN(_ deviceId: String, _ code: String) async -> Bool {
-        guard let api else {
+        guard let backend else {
             show("Aucun serveur configuré")
             return false
         }
         let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        // Le serveur refuse déjà tout ce qui n'est pas 6 caractères hexa ; ce
+        // Le backend refuse déjà tout ce qui n'est pas 6 caractères hexa ; ce
         // contrôle local évite l'aller-retour et surtout la perte du code que
         // l'utilisateur est en train de lire sur l'écran de la TV.
         guard normalized.count == 6, normalized.allSatisfy(\.isHexDigit) else {
@@ -227,7 +288,7 @@ final class AppStore {
             return false
         }
         do {
-            try await api.sendPIN(device: deviceId, pin: normalized)
+            try await backend.sendPIN(device: deviceId, pin: normalized)
             Haptics.success()
             show("Code envoyé…", ok: true)
             await refreshNow()
@@ -241,13 +302,13 @@ final class AppStore {
 
     /// Réaligne le suivi du mute sans toucher à la TV. Utile seulement quand
     /// l'état n'est pas lu sur l'appareil (muteSource `events` ou `intent`) :
-    /// le serveur croit alors une chose que la TV ne confirme pas.
+    /// le backend croit alors une chose que la TV ne confirme pas.
     func resyncMute(_ device: DeviceState) async {
-        guard let api else { return show("Aucun serveur configuré") }
+        guard let backend else { return show("Aucun serveur configuré") }
         let target = !device.muted
         Haptics.tap()
         do {
-            try await api.setMuteIntent(device: device.id, muted: target)
+            try await backend.setMuteIntent(device: device.id, muted: target)
             show(target ? "Suivi : MUET" : "Suivi : ACTIF", ok: true)
         } catch {
             Haptics.warning()
@@ -297,21 +358,21 @@ final class AppStore {
     /// Catalogue et scènes personnalisées ne bougent qu'après une action de
     /// l'utilisateur : hors du sondage, chargés une fois puis sur demande.
     func reloadCatalog() async {
-        guard let api, let types = try? await api.catalog() else { return }
+        guard let backend, let types = try? await backend.catalog() else { return }
         catalog = types
     }
 
     func reloadCustomScenes() async {
-        guard let api, let scenes = try? await api.customScenes() else { return }
+        guard let backend, let scenes = try? await backend.customScenes() else { return }
         customScenes = scenes
     }
 
     private func loadStatics() async {
-        guard let api, !didLoadStatics, !loadingStatics else { return }
+        guard let backend, !didLoadStatics, !loadingStatics else { return }
         loadingStatics = true
         defer { loadingStatics = false }
-        let types = try? await api.catalog()
-        let scenes = try? await api.customScenes()
+        let types = try? await backend.catalog()
+        let scenes = try? await backend.customScenes()
         if let types { catalog = types }
         if let scenes { customScenes = scenes }
         // Sur échec réseau, on laisse la porte ouverte à un nouvel essai au
@@ -338,7 +399,7 @@ final class AppStore {
     private func poll() async {
         while !Task.isCancelled {
             await refreshNow()
-            // Backoff : serveur éteint = 24 requêtes/minute pour rien, radio
+            // Backoff : backend muet = 24 requêtes/minute pour rien, radio
             // réveillée à chaque fois. On desserre jusqu'à 30 s.
             let seconds = failures == 0
                 ? Self.pollSeconds
@@ -397,15 +458,48 @@ final class AppStore {
 
     private func apply(serverURL url: URL?) {
         let cleaned = url.map(Self.normalize)
-        guard cleaned != storedServerURL else { return }
+        // Enregistrer une adresse, c'est demander le mode serveur : c'est le
+        // seul sens que puisse avoir l'écran « choisir le serveur », et cela
+        // laisse une porte de sortie au mode direct sans écran dédié.
+        // L'effacer ne change en revanche pas de mode : « Oublier ce serveur »
+        // doit continuer à ramener sur l'écran de configuration.
+        let nextMode: ControlMode = cleaned == nil ? mode : .server
+        guard cleaned != storedServerURL || nextMode != mode else { return }
         storedServerURL = cleaned
-        api = cleaned.map { APIClient(baseURL: $0) }
         if let cleaned {
             defaults.set(cleaned.absoluteString, forKey: Self.urlDefaultsKey)
         } else {
             defaults.removeObject(forKey: Self.urlDefaultsKey)
         }
-        // Repartir de zéro : garder les tuiles de l'ancien serveur pendant la
+        if nextMode != mode {
+            mode = nextMode
+            defaults.set(nextMode.rawValue, forKey: Self.modeDefaultsKey)
+        }
+        rebuildAndReset()
+    }
+
+    /// Construit le backend correspondant au mode courant. Ne touche pas à
+    /// l'état affiché : c'est `rebuildAndReset()` qui s'en charge (l'init, lui,
+    /// n'a rien à effacer).
+    private func rebuildBackend() {
+        switch mode {
+        case .direct:
+            api = BackendClient(backend: makeDirectBackend())
+            connection = .searching
+        case .server:
+            if let url = storedServerURL {
+                let http = APIClient(baseURL: url)
+                api = BackendClient(backend: ServerBackend(api: http), http: http)
+                connection = .searching
+            } else {
+                api = nil
+                connection = .needsSetup
+            }
+        }
+    }
+
+    private func rebuildAndReset() {
+        // Repartir de zéro : garder les tuiles du backend précédent pendant la
         // première réponse du nouveau afficherait des TV qui n'existent pas ici.
         server = nil
         catalog = []
@@ -414,9 +508,13 @@ final class AppStore {
         activeRoom = nil
         failures = 0
         didLoadStatics = false
-        connection = cleaned == nil ? .needsSetup : .searching
+        // Une réponse encore en vol appartient à l'ancien backend : sans cette
+        // invalidation, elle se poserait sur le nouvel écran comme si elle
+        // venait de lui.
+        appliedSeq = requestSeq
+        rebuildBackend()
         restartPolling()
-        if cleaned != nil { Task { await self.loadStatics() } }
+        if api != nil { Task { await self.loadStatics() } }
     }
 
     /// Une barre finale change la comparaison d'égalité sans rien changer au
@@ -427,7 +525,7 @@ final class AppStore {
         return URL(string: text) ?? url
     }
 
-    /// Les messages du serveur sont déjà en français et pensés pour
+    /// Les messages du backend sont déjà en français et pensés pour
     /// l'utilisateur final : on les affiche tels quels, jamais reformulés.
     private func humanMessage(_ error: Error) -> String {
         if let apiError = error as? APIError {
@@ -435,6 +533,104 @@ final class AppStore {
             return apiError.errorDescription ?? "Serveur injoignable"
         }
         if error is CancellationError { return "Requête interrompue" }
+        // Le pilotage direct lève ses propres erreurs (« Autorise le débogage
+        // ADB sur la TV ») : elles sont déjà rédigées, on ne les traduit pas.
+        if let localized = (error as? any LocalizedError)?.errorDescription { return localized }
         return (error as NSError).localizedDescription
+    }
+}
+
+// MARK: - Façade des écrans de gestion
+
+/// Surface historique de l'`APIClient`, redirigée vers le backend courant.
+///
+/// Quatorze écrans appellent `store.api.…`. Leur imposer une réécriture pour que
+/// le mode direct existe reviendrait à noyer le changement de fond dans du
+/// bruit : la signature des appels ne bouge donc pas d'une virgule, seul le
+/// destinataire change. On ne trouve ici que de la traduction — les décisions
+/// appartiennent au backend, jamais à l'app.
+nonisolated struct BackendClient: Sendable {
+
+    let backend: any TVBackend
+
+    /// Client HTTP brut, présent uniquement en mode serveur, et réservé à ce que
+    /// le protocole `TVBackend` ne porte pas (la marque).
+    private let http: APIClient?
+
+    init(backend: any TVBackend, http: APIClient? = nil) {
+        self.backend = backend
+        self.http = http
+    }
+
+    // MARK: - Registre d'appareils
+
+    func devices() async throws -> [DeviceRecord] {
+        try await backend.devices()
+    }
+
+    func addDevice(name: String, type: String, host: String, room: String, port: Int?) async throws -> DeviceRecord {
+        // Identifiant vide : c'est le backend qui le fabrique, l'app n'en
+        // invente jamais — un identifiant deviné ne survivrait pas au premier
+        // conflit avec le registre.
+        let record = DeviceRecord(id: "", name: name, type: type, host: host, port: port, room: room)
+        return try await backend.addDevice(record)
+    }
+
+    func updateDevice(id: String, patch: [String: String]) async throws -> DeviceRecord {
+        try await backend.updateDevice(id: id, patch: patch)
+    }
+
+    func deleteDevice(id: String) async throws {
+        try await backend.deleteDevice(id: id)
+    }
+
+    func renameRoom(from: String, to: String) async throws -> Int {
+        try await backend.renameRoom(from: from, to: to)
+    }
+
+    // MARK: - Scènes personnalisées
+
+    func customScenes() async throws -> [CustomScene] {
+        try await backend.customScenes()
+    }
+
+    func createScene(label: String, room: String?, actions: [SceneAction]) async throws -> CustomScene {
+        try await backend.saveScene(CustomScene(id: "", label: label, room: room, actions: actions))
+    }
+
+    func updateScene(id: String, label: String, room: String?, actions: [SceneAction]) async throws -> CustomScene {
+        try await backend.saveScene(CustomScene(id: id, label: label, room: room, actions: actions))
+    }
+
+    func deleteScene(id: String) async throws {
+        try await backend.deleteScene(id: id)
+    }
+
+    // MARK: - Découverte
+
+    func discover() async throws -> DiscoveryResult {
+        try await backend.discover()
+    }
+
+    // MARK: - Marque
+
+    /// La marque (nom + accroche) est une notion du serveur : elle vit dans son
+    /// stockage et habille aussi son interface web. Le protocole `TVBackend` ne
+    /// la porte donc pas, et en pilotage direct l'écran de réglages retombe sur
+    /// la marque déjà reçue dans l'état — ce qu'il sait faire.
+    nonisolated struct BrandUnavailable: LocalizedError, Sendable {
+        var errorDescription: String? {
+            "La marque se règle depuis le serveur — indisponible en pilotage direct."
+        }
+    }
+
+    func settings() async throws -> Settings {
+        guard let http else { throw BrandUnavailable() }
+        return try await http.settings()
+    }
+
+    func saveSettings(brandName: String?, tagline: String?) async throws -> Settings {
+        guard let http else { throw BrandUnavailable() }
+        return try await http.saveSettings(brandName: brandName, tagline: tagline)
     }
 }
