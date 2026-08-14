@@ -42,7 +42,10 @@ build). Tout l'état persiste dans `DATA_DIR`.
 | `src/manager.js` | Une instance de pilote par appareil, cycle de vie à chaud |
 | `src/scenes.js` | Moteur de scènes (données, pas code), sensible aux capacités |
 | `src/discovery.js` | Scan réseau multi-ports + déduction de type |
-| `public/index.html` | UI complète (pièces, scènes, réglages, guides) |
+| `public/index.html` | UI complète (pièces, scènes + éditeur, réglages, guides) |
+| `public/sw.js` | Coquille hors-ligne PWA — `/api/*` ne passe JAMAIS par le cache |
+| `extras/make-icons.mjs` | Génère `public/icon-*.png` (encodeur PNG maison, zéro dépendance) |
+| `extras/extract-repo.sh` | Prépare l'extraction vers un dépôt autonome (subtree split) |
 
 ### Les trois idées à ne pas casser
 
@@ -56,6 +59,11 @@ Ordre de préférence dans `muteSource` : `volume` (adb, idéal) → `device`
 **Ne jamais revenir à un toggle non vérifié.**
 
 **2. Un seul verrou adb pour tout le processus** (`withLock` dans `adb.js`).
+La découverte réseau y passe AUSSI (`adbModel` dans `discovery.js`) : elle vise
+des hôtes déjà enregistrés, donc un scan lancé pendant un solo frapperait adb
+en parallèle des pilotes. Toute sonde périodique doit avoir une garde de
+réentrance (`_refreshing`, `_polling`) : la file du verrou n'est pas bornée et
+un cycle de récupération dure plus longtemps que l'intervalle de sonde.
 La connexion adb TCP des TV décroche dès qu'on la frappe en parallèle : c'est ce
 qui faisait passer la Fire TV « hors ligne » à chaque changement de volume. Les
 décisions composées (lire → décider → écrire) doivent être **entièrement dans le
@@ -87,6 +95,12 @@ scènes ignorent les appareils incapables au lieu de produire une erreur.
 - **Interface et messages d'erreur en français.** Les erreurs de pilote
   remontent telles quelles dans `errors[]` — elles doivent être lisibles par
   l'utilisateur final.
+- **Budget « liquid glass » : 4 surfaces floutées max** (en-tête, dock de
+  pièces, modale, toast — voir le bloc `@supports` en fin de feuille de style).
+  Les autres panneaux simulent le verre par translucidité + reflet, sans
+  `backdrop-filter` : chaque couche de blur supplémentaire se paie en GPU et
+  en batterie sur téléphone. Retours tactiles en `transform`/`opacity`
+  uniquement, jamais d'animation de blur ni de géométrie.
 - **Les scènes sont best-effort** : une TV hors ligne n'empêche jamais les
   autres. Toujours **200 + `errors[]`**, jamais de 500 global.
 - Commentaires en français, expliquant le *pourquoi* (pièges matériels), pas le
@@ -100,7 +114,27 @@ scènes ignorent les appareils incapables au lieu de produire une erreur.
 
 **Vérifié :** 24/24 tests unitaires ; contrat d'API (17 checks) ; migration
 depuis l'ancienne config à deux TV, certificat de pairing repris ; UI rendue et
-inspectée ; scénarios TV hors ligne.
+inspectée ; scénarios TV hors ligne ; éditeur de scènes personnalisées exercé
+de bout en bout dans un navigateur contre deux appareils factices (création,
+édition, suppression, exécution best-effort avec erreurs lisibles) ; manifest,
+icônes et service worker servis avec les bons types MIME.
+
+**Audit de readiness (14 agents) et correctifs appliqués.** Les 7 défauts
+confirmés par contre-expertise ont été corrigés et vérifiés en exécution :
+
+| Défaut | Correctif |
+|--------|-----------|
+| `devices.json` écrit non atomiquement ; corruption confondue avec un premier démarrage → registre vidé en silence | Écriture temporaire + `rename` ; « absent » ≠ « illisible » : sauvegarde `.corrompu-<ts>` et refus de démarrer avec un message actionnable |
+| `POST /connect` sans `try` → un rejet tuait tout le processus | `try/catch` → 502, comme `/key` |
+| La découverte contournait le verrou adb | `adbModel` passe par `withLock`/`adbUnlocked` |
+| `volCmdCache` gravé sur `none` après un simple timeout → mute absolu perdu à vie | On ne mémorise `none` que si la commande a RÉPONDU sans être comprise ; « Connecter » purge le cache |
+| `_sidecarPoll` s'empilait sans borne dans la file du verrou | Garde `_polling` (comme `_refreshing` côté Fire TV) |
+| `remote.start()` sans délai → `connecting` bloqué à vie, pilote mort | Course avec `START_TIMEOUT`, jamais pendant une saisie de PIN ; génération invalidée puis reconnexion |
+| Modale de pairing infermable → interface entièrement bloquée | Bouton « Plus tard » + clic extérieur, oubli par appareil, bouton « Saisir le code » pour rouvrir ; côté pilote, abandon du pairing après `PAIRING_TIMEOUT` |
+
+Ajouts liés : suppression d'appareil en **deux taps** (elle détruit le
+certificat de pairing) et cibles portées à 44 px ; `extract-repo.sh` détecte
+désormais aussi les fichiers non suivis.
 
 **JAMAIS validé sur matériel réel — le vrai reste à faire :**
 - La refonte du mute en boucle fermée **n'a pas encore tourné sur les TV de
@@ -139,10 +173,17 @@ ce qui ferait retomber le mute en mode `intent`.
 ## Suite envisagée
 
 1. **Validation sur les TV réelles** (bloquant pour parler de « production »).
-2. UI des scènes personnalisées (le moteur et l'API existent déjà).
-3. Port mobile iOS/Android : **clients de la même API HTTP**, rien à réécrire
-   côté logique. Attention : les protocoles étant strictement locaux, aucun
-   back-end cloud ne peut piloter les TV — soit le serveur reste sur le LAN
-   (NAS), soit l'app embarque la couche de contrôle en natif.
-4. Sortir le projet dans son propre dépôt (il vit aujourd'hui sous `salon-tv/`
-   dans le dépôt `wave_mcp`, ce qui n'a plus de sens).
+2. ~~UI des scènes personnalisées~~ — **fait** : section « Scènes
+   personnalisées » dans les réglages + modale d'édition (actions par appareil,
+   touche optionnelle). Une scène sans pièce reste visible même en
+   configuration mono-pièce.
+3. Port mobile : la **PWA est désormais installable** (service worker coquille
+   hors-ligne, icônes SVG + PNG maskable, apple-touch-icon). Une app native
+   resterait un client de la même API HTTP. Attention : les protocoles étant
+   strictement locaux, aucun back-end cloud ne peut piloter les TV — soit le
+   serveur reste sur le LAN (NAS), soit l'app embarque la couche de contrôle
+   en natif.
+4. Sortir le projet dans son propre dépôt : **préparé** —
+   `sh salon-tv/extras/extract-repo.sh` depuis la racine (refuse de tourner
+   tant que salon-tv/ a des changements non committés ; le push vers GitHub
+   reste manuel, instructions affichées en fin de script).
