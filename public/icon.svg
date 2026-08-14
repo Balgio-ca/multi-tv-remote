@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Icône de l'app : le VU-mètre, motif central de l'interface. -->
+  <rect width="512" height="512" rx="96" fill="#0a0b0d"/>
+  <rect x="88"  y="266" width="48" height="110" rx="10" fill="#38d66b"/>
+  <rect x="160" y="206" width="48" height="170" rx="10" fill="#38d66b"/>
+  <rect x="232" y="146" width="48" height="230" rx="10" fill="#38d66b"/>
+  <rect x="304" y="86"  width="48" height="290" rx="10" fill="#38d66b"/>
+  <rect x="376" y="146" width="48" height="230" rx="10" fill="#f0a83a"/>
+</svg>
