@@ -1,0 +1,139 @@
+# =============================================================================
+# Multi TV Remote — pile Portainer prête à coller
+# =============================================================================
+#
+# Où coller ce fichier :
+#   Portainer -> Stacks -> Add stack -> Web editor
+#   Nom de la stack : multi-tv-remote
+#   Coller TOUT ce fichier, puis « Deploy the stack ».
+#
+# Cette variante utilise l'IMAGE DÉJÀ CONSTRUITE publiée par la CI du dépôt :
+# rien n'est compilé sur le NAS (pas de npm, pas de build, pas de Git).
+# Si tu préfères construire depuis les sources, utilise plutôt
+# docker-compose.build.yml (même dossier).
+#
+# PRÉREQUIS UNIQUE : l'image doit être PUBLIQUE sur GHCR, sinon le NAS reçoit
+# « denied » ou « manifest unknown » au moment du pull. Voir README.md,
+# section « Rendre l'image GHCR publique ».
+#
+# Guide complet (pas à pas, captures des menus) : ./README.md
+# -----------------------------------------------------------------------------
+
+services:
+  multi-tv-remote:
+    # ---------------------------------------------------------------------
+    # IMAGE
+    # ---------------------------------------------------------------------
+    # « latest » suit la branche principale. Pour figer une version connue
+    # comme fonctionnelle, remplace par un tag précis (ex. :v1.0.0) une fois
+    # que le dépôt publie des tags. Rien d'autre à changer.
+    image: ghcr.io/balgio-ca/multi-tv-remote:latest
+
+    # Nom visible dans Portainer -> Containers. Purement cosmétique.
+    container_name: multi-tv-remote
+
+    # ---------------------------------------------------------------------
+    # RÉSEAU — NE PAS TOUCHER
+    # ---------------------------------------------------------------------
+    # « host » signifie : le conteneur partage la carte réseau du NAS, sans
+    # NAT ni réseau virtuel Docker.
+    #
+    # Ce n'est pas une préférence, c'est une obligation technique. En réseau
+    # « bridge » (le défaut de Docker), TROIS choses échouent :
+    #   1. l'appairage Android TV (mDNS/TLS) — la TV ne voit pas le serveur ;
+    #   2. adb sur TCP — la session décroche ou n'aboutit jamais ;
+    #   3. le scan du réseau local — le conteneur ne voit que le réseau Docker,
+    #      donc aucune TV n'est trouvée ;
+    #   4. l'annonce mDNS qui permet à l'app iOS de trouver le serveur toute
+    #      seule (elle retomberait sur la saisie manuelle de l'IP).
+    #
+    # CONSÉQUENCE IMPORTANTE : en mode host, la directive « ports: » de Docker
+    # est totalement IGNORÉE. Écrire « ports: - 9000:8099 » ne ferait rien du
+    # tout. C'est la variable PORT ci-dessous qui décide du port d'écoute, et
+    # le service est joignable directement sur http://IP-DU-NAS:<PORT>.
+    # C'est pourquoi il n'y a aucun bloc « ports: » dans ce fichier.
+    network_mode: host
+
+    # Redémarre tout seul après un reboot du NAS ou un plantage.
+    # « unless-stopped » = sauf si TU l'as arrêté à la main.
+    restart: unless-stopped
+
+    # ---------------------------------------------------------------------
+    # VARIABLES — tout ce bloc est modifiable sans rien casser
+    # ---------------------------------------------------------------------
+    environment:
+      # Port d'écoute du serveur web. Change-le UNIQUEMENT si 8099 est déjà
+      # pris sur le NAS (voir « le port 8099 est déjà pris » dans le README).
+      # ATTENTION : si tu changes cette valeur, change AUSSI le 8099 de la
+      # ligne « healthcheck » plus bas, sinon Docker croira le conteneur
+      # malade et l'affichera « unhealthy » en permanence.
+      PORT: "8099"
+
+      # Dossier des données À L'INTÉRIEUR du conteneur. À laisser tel quel :
+      # c'est la moitié gauche du montage déclaré dans « volumes: » qui décide
+      # de l'emplacement réel sur le NAS.
+      DATA_DIR: "/app/data"
+
+      # Nom et sous-titre affichés en haut de l'app, et sous l'icône une fois
+      # l'app installée sur l'écran d'accueil du téléphone.
+      # Modifiables aussi plus tard dans Réglages -> Marque (l'app garde alors
+      # ta saisie et ignore ces variables).
+      BRAND_NAME: "MANCAVE"
+      TAGLINE: "multi tv universal remote"
+
+      # --- Amorçage (FACULTATIF — laisse commenté dans le doute) -----------
+      # Utilisées UNE SEULE FOIS, au tout premier démarrage, si le fichier
+      # devices.json n'existe pas encore : elles créent deux appareils de
+      # départ. Ensuite tout se gère dans l'app (scan réseau ou ajout manuel)
+      # et ces variables sont ignorées. La méthode normale est le scan depuis
+      # l'interface : tu n'as pas besoin de ça pour une installation neuve.
+      # SHIELD_HOST: "192.168.0.70"   # IP d'une Android TV / Shield
+      # FIRETV_HOST: "192.168.0.13"   # IP d'une Fire TV
+      # FIRETV_PORT: "5555"           # port adb TCP
+
+    # ---------------------------------------------------------------------
+    # DONNÉES — LE POINT CRITIQUE
+    # ---------------------------------------------------------------------
+    # Ce volume contient les CERTIFICATS D'APPAIRAGE de tes Android TV, en plus
+    # du registre d'appareils, des pièces, des scènes et des niveaux audio
+    # mémorisés.
+    #
+    # Le supprimer = devoir RÉ-APPAIRER chaque TV une par une (code PIN affiché
+    # à l'écran), et tout reconfigurer. Ne le supprime pas « pour faire propre »
+    # en désinstallant la stack : dans Portainer, retirer une stack ne supprime
+    # PAS les volumes nommés, mais un passage dans Volumes -> Remove, si.
+    #
+    # Volume nommé : Docker le gère seul, il survit à la suppression et à la
+    # recréation du conteneur. Tu le retrouves dans Portainer -> Volumes sous
+    # le nom « multi-tv-remote_donnees » (Portainer préfixe avec le nom de la
+    # stack).
+    volumes:
+      - donnees:/app/data
+      # Variante « dossier visible sur le NAS » (plus facile à sauvegarder avec
+      # les outils du NAS) : commente la ligne ci-dessus, décommente celle-ci et
+      # adapte le chemin de gauche à ton NAS. Le dossier doit exister.
+      #   UGREEN / Synology : /volume1/docker/multi-tv-remote
+      #   QNAP              : /share/Container/multi-tv-remote
+      #   Unraid            : /mnt/user/appdata/multi-tv-remote
+      # - /volume1/docker/multi-tv-remote:/app/data
+
+    # ---------------------------------------------------------------------
+    # SANTÉ
+    # ---------------------------------------------------------------------
+    # Interroge la sonde /healthz du serveur. Portainer affiche alors
+    # « healthy » / « unhealthy » à côté du conteneur — c'est le moyen le plus
+    # rapide de savoir si le serveur tourne vraiment, sans ouvrir l'app.
+    # wget est fourni par l'image (busybox), aucun outil à installer.
+    # Le 8099 ci-dessous doit rester ALIGNÉ sur la variable PORT plus haut.
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8099/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # Laisse au serveur le temps de démarrer avant de le juger malade.
+      start_period: 15s
+
+# Déclaration du volume nommé référencé plus haut. Ne rien mettre dedans :
+# Docker choisit l'emplacement et le gère.
+volumes:
+  donnees:

@@ -2,14 +2,15 @@
   "name": "deck",
   "version": "1.0.0",
   "private": true,
-  "description": "Télécommande web auto-hébergée : pilote plusieurs TV (Android TV / Shield et Fire TV) par pièce, depuis un téléphone.",
+  "description": "Télécommande web auto-hébergée : pilote plusieurs TV (Android TV / Google TV et Fire TV) par pièce, depuis un téléphone.",
   "type": "module",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "start": "node src/server.js",
-    "test": "node --test"
+    "start": "node --env-file-if-exists=.env src/server.js",
+    "test": "node --test",
+    "docker:build": "docker build --build-arg VERSION=$npm_package_version -t multi-tv-remote:$npm_package_version -t multi-tv-remote:latest ."
   },
   "dependencies": {
     "androidtv-remote": "^1.0.10",

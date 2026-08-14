@@ -1,31 +1,104 @@
+# Multi TV Remote — pile de DÉVELOPPEMENT : construit l'image depuis les
+# sources de ce dossier.
+#
+#   docker compose up -d --build      # démarrer / reconstruire après un git pull
+#   docker compose logs -f            # suivre les logs
+#   docker compose down               # arrêter (les données de ./data restent)
+#
+# Pour un NAS / Portainer, ne pas utiliser ce fichier : il faut les sources et
+# un build local. Voir la pile prête à coller du README, qui part d'une image
+# déjà construite.
+#
+# Pas de clé « version: » : obsolète depuis Compose v2, elle ne produit plus
+# qu'un avertissement.
+#
+# ATTENTION Docker Desktop (macOS / Windows) : `network_mode: host` n'y donne
+# PAS accès au réseau de la machine — le conteneur voit le réseau de la VM
+# Linux interne, donc ni les TV, ni le mDNS. Sur Mac, développe avec
+# `npm start` ; ce fichier vise un hôte Linux (NAS, mini-PC, Raspberry Pi).
+
 services:
-  deck:
+  multi-tv-remote:
     build: .
-    container_name: deck
-    # OBLIGATOIRE : le pairing Android TV (mDNS/TLS), adb et le scan réseau
-    # échouent tous en mode bridge.
+    # Suffixé « -dev » pour pouvoir coexister avec la pile du NAS sans que
+    # l'une écrase le conteneur de l'autre.
+    container_name: multi-tv-remote-dev
+
+    # OBLIGATOIRE, ce n'est pas une préférence de confort :
+    #   - l'appairage Android TV passe par mDNS + TLS sur le réseau local ;
+    #   - adb doit joindre les TV directement en TCP ;
+    #   - le scan réseau énumère le /24 de l'hôte ;
+    #   - le serveur s'annonce lui-même en mDNS (src/mdns.js, UDP 5353
+    #     multicast) pour que l'app iOS le trouve.
+    # Les quatre échouent en mode « bridge ».
+    #
+    # CONSÉQUENCE : en mode host, la directive « ports: » est IGNORÉE. Il est
+    # donc inutile d'en ajouter une — c'est la variable PORT ci-dessous qui
+    # décide du port réellement ouvert sur l'hôte. L'interface est alors sur
+    # http://<IP-de-l-hôte>:8099
     network_mode: host
+
+    # Redémarre après un reboot du NAS ou un crash, mais pas après un
+    # « docker compose stop » explicite.
     restart: unless-stopped
+
+    # Les valeurs ${...} viennent du fichier .env placé À CÔTÉ de ce
+    # docker-compose.yml (mécanisme intégré à Compose, aucune directive
+    # env_file nécessaire). Absent → les défauts ci-dessous s'appliquent.
+    # Voir .env.example pour ce que fait chaque variable.
     environment:
-      PORT: "8099"
-      DATA_DIR: "/app/data"
-      # Marque affichée (modifiable ensuite dans les réglages de l'app).
-      BRAND_NAME: "MANCAVE"
-      TAGLINE: "multi tv universal remote"
-      # --- Amorçage (facultatif) ---
-      # Au TOUT premier démarrage, si data/devices.json n'existe pas encore,
-      # ces variables créent automatiquement deux appareils. Ensuite, tout se
-      # gère dans l'app (scan réseau / ajout manuel) et elles sont ignorées.
-      SHIELD_HOST: "192.168.0.70"
-      FIRETV_HOST: "192.168.0.13"
-      FIRETV_PORT: "5555"
+      PORT: "${PORT:-8099}"
+      # Doit rester /app/data : c'est le point de montage du volume ci-dessous.
+      DATA_DIR: /app/data
+      # Nom affiché dans l'app, sur l'écran d'accueil (manifest PWA) et sur la
+      # TV pendant l'appairage. Modifiable ensuite dans Réglages → Marque,
+      # auquel cas le réglage enregistré prime sur ces variables.
+      BRAND_NAME: "${BRAND_NAME:-MANCAVE}"
+      TAGLINE: "${TAGLINE:-multi tv universal remote}"
+      # --- Amorçage facultatif ---
+      # Lues UNIQUEMENT si data/devices.json n'existe pas encore : elles créent
+      # jusqu'à deux appareils de départ (un par variable renseignée). Ensuite tout se gère dans l'app (scan réseau ou
+      # ajout manuel) et elles sont ignorées. Vides par défaut : une
+      # installation neuve n'en a pas besoin.
+      SHIELD_HOST: "${SHIELD_HOST:-}"
+      FIRETV_HOST: "${FIRETV_HOST:-}"
+      FIRETV_PORT: "${FIRETV_PORT:-}"
+
     volumes:
-      # Persiste le registre d'appareils, les scènes, les certificats de
-      # pairing et les niveaux audio mémorisés. À conserver.
+      # CRITIQUE. Ce dossier contient les CERTIFICATS D'APPAIRAGE
+      # (cert-<id>.json), le registre d'appareils, les scènes personnalisées,
+      # les réglages et les niveaux audio mémorisés.
+      # Le perdre oblige à ré-appairer CHAQUE TV à la main (code PIN affiché
+      # sur l'écran) et à tout re-saisir. À sauvegarder.
+      # Bind mount volontaire plutôt qu'un volume nommé : les données restent
+      # visibles dans server/data, faciles à copier, et « docker compose down »
+      # n'y touche pas.
       - ./data:/app/data
+
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8099/healthz"]
+      # Redondante avec le HEALTHCHECK de l'image (identique) : celui de
+      # l'image sert aux `docker run` nus, celui-ci reste visible ici pour
+      # qu'on sache ce qui est surveillé. Compose donne la priorité à ce bloc.
+      # Le « $$ » échappe l'interpolation Compose : c'est le shell DU
+      # CONTENEUR qui lit PORT, la sonde suit donc le port réellement utilisé.
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:$${PORT:-8099}/healthz > /dev/null 2>&1 || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
+      # Le serveur refuse de démarrer si le registre est illisible : laisser
+      # 10 s avant de compter les échecs évite de le déclarer malade pendant
+      # son démarrage normal.
       start_period: 10s
+
+    # Un processus ne doit jamais pouvoir gagner de privilèges via un binaire
+    # setuid. Sans effet visible ici, gratuit à poser.
+    security_opt:
+      - no-new-privileges:true
+
+    # Le serveur logge chaque scan et chaque erreur de TV : sur un NAS qui
+    # tourne des mois, un fichier de log non borné finit par remplir le disque.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

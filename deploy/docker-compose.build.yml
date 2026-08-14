@@ -1,0 +1,92 @@
+# =============================================================================
+# Multi TV Remote — variante « je construis depuis les sources »
+# =============================================================================
+#
+# À utiliser À LA PLACE de portainer-stack.yml dans trois cas :
+#   1. l'image ghcr.io/balgio-ca/multi-tv-remote n'est pas (encore) publique,
+#      ou n'a jamais été publiée : le pull échoue avec « denied » ou
+#      « manifest unknown » ;
+#   2. ton NAS / ta machine a une architecture que l'image publiée ne couvre
+#      pas (message « no matching manifest for linux/arm64 » par exemple) ;
+#   3. tu as modifié le code et tu veux faire tourner TA version.
+#
+# Contrepartie : la construction se fait sur la machine, elle dure quelques
+# minutes (npm install + paquet android-tools) et exige un accès Internet.
+#
+# --- Méthode A : Portainer, déploiement depuis le dépôt Git -----------------
+#   Stacks -> Add stack -> Repository
+#     Repository URL         : https://github.com/Balgio-ca/multi-tv-remote
+#     Repository reference   : refs/heads/main
+#     Compose path           : deploy/docker-compose.build.yml
+#   puis « Deploy the stack ». Portainer clone le dépôt et construit l'image.
+#
+# --- Méthode B : en ligne de commande --------------------------------------
+#   git clone https://github.com/Balgio-ca/multi-tv-remote.git
+#   cd multi-tv-remote
+#   docker compose -f deploy/docker-compose.build.yml up -d --build
+#
+# Guide complet : ./README.md
+# -----------------------------------------------------------------------------
+
+services:
+  multi-tv-remote:
+    # ---------------------------------------------------------------------
+    # CONSTRUCTION
+    # ---------------------------------------------------------------------
+    # Le contexte est relatif à CE fichier : deploy/../server = le dossier
+    # server/ du dépôt, qui contient le Dockerfile, le code et le package.json.
+    # Ne déplace pas ce fichier hors de deploy/ sans corriger ce chemin.
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+
+    # Nom local de l'image construite (évite un nom auto du type
+    # « multi-tv-remote-multi-tv-remote »).
+    image: multi-tv-remote:local
+    container_name: multi-tv-remote
+
+    # ---------------------------------------------------------------------
+    # RÉSEAU — NE PAS TOUCHER
+    # ---------------------------------------------------------------------
+    # Obligatoire : en mode « bridge », l'appairage Android TV (mDNS/TLS), adb,
+    # le scan du réseau local et l'annonce mDNS pour l'app iOS échouent tous.
+    # Conséquence : la directive « ports: » est IGNORÉE en mode host — c'est la
+    # variable PORT ci-dessous qui décide du port d'écoute.
+    network_mode: host
+
+    restart: unless-stopped
+
+    environment:
+      # Si tu changes PORT, change AUSSI le 8099 du healthcheck plus bas.
+      PORT: "8099"
+      # Chemin interne au conteneur : à laisser tel quel.
+      DATA_DIR: "/app/data"
+      # Affichage (modifiable ensuite dans Réglages -> Marque).
+      BRAND_NAME: "MANCAVE"
+      TAGLINE: "multi tv universal remote"
+      # Confort de lecture des journaux, sans effet sur le pilotage des TV.
+      # Amorçage facultatif, lu au tout premier démarrage seulement :
+      # SHIELD_HOST: "192.168.0.70"
+      # FIRETV_HOST: "192.168.0.13"
+      # FIRETV_PORT: "5555"
+
+    # ---------------------------------------------------------------------
+    # DONNÉES — CRITIQUE
+    # ---------------------------------------------------------------------
+    # Contient les CERTIFICATS D'APPAIRAGE des Android TV, le registre
+    # d'appareils, les pièces, les scènes et les volumes mémorisés.
+    # Le supprimer oblige à ré-appairer chaque TV au code PIN.
+    volumes:
+      - donnees:/app/data
+      # Variante dossier visible sur le NAS (adapte le chemin, il doit exister) :
+      # - /volume1/docker/multi-tv-remote:/app/data
+
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8099/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  donnees:

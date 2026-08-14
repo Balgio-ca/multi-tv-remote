@@ -1,0 +1,101 @@
+# Intégration continue du serveur Node.
+#
+# Objectif : attraper en moins d'une minute ce qui casserait un déploiement sur
+# le NAS — une faute de syntaxe dans un fichier qu'aucun test n'importe, un test
+# rouge, un package-lock.json désynchronisé de package.json.
+#
+# Volontairement sans dépendance externe et sans aucun secret : ce workflow
+# tourne tel quel sur un fork, chez n'importe qui, sans configuration.
+
+name: CI
+
+on:
+  push:
+    paths:
+      # On ne relance rien quand seuls l'app iOS, le README racine ou le
+      # workflow de publication changent.
+      - 'server/**'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    paths:
+      - 'server/**'
+      - '.github/workflows/ci.yml'
+  # Bouton « Run workflow » dans l'onglet Actions, pour relancer à la main.
+  workflow_dispatch:
+
+# Principe du moindre privilège : ce workflow ne fait que lire le dépôt. Il n'a
+# besoin ni d'écrire, ni de publier un paquet — contrairement à
+# docker-publish.yml qui, lui, demande explicitement « packages: write ».
+permissions:
+  contents: read
+
+# Deux pushs rapprochés sur la même branche : le premier est annulé, inutile de
+# payer deux fois la même vérification.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verifier:
+    name: Node 22 — syntaxe + tests
+    runs-on: ubuntu-latest
+    # Ce job dure normalement moins de deux minutes : au-delà de dix, quelque
+    # chose est bloqué et il vaut mieux échouer que consommer des minutes.
+    timeout-minutes: 10
+
+    # Le serveur vit sous server/ (le dépôt est un monodépôt : il contient aussi
+    # ios/). Sans ça, il faudrait préfixer chaque commande.
+    defaults:
+      run:
+        working-directory: server
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer Node 22
+        uses: actions/setup-node@v4
+        with:
+          # package.json déclare « engines: node >= 22 » et l'image Docker est
+          # basée sur node:22-alpine : on teste sur la version réellement
+          # utilisée en production, pas sur la dernière en date.
+          node-version: '22'
+          # Met en cache ~/.npm entre les exécutions. Le chemin du lock doit
+          # être donné explicitement : il n'est pas à la racine du dépôt, et
+          # sans cette ligne le cache serait silencieusement inactif.
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Installer les dépendances (npm ci)
+        # `npm ci` et non `npm install` : il installe EXACTEMENT ce que décrit
+        # package-lock.json et ÉCHOUE si le lock a divergé de package.json.
+        # C'est ce qui garantit que ce qu'on teste ici correspond à ce que
+        # l'image Docker embarquera. Le projet n'a que deux dépendances
+        # (express, androidtv-remote) : l'installation prend quelques secondes.
+        run: npm ci
+
+      - name: Vérifier la syntaxe de tous les fichiers de src/
+        shell: bash
+        # `node --check` analyse le fichier et s'arrête là : il ne l'exécute
+        # PAS. Aucun effet de bord — pas de connexion adb, pas d'ouverture de
+        # port, pas d'annonce mDNS. C'est justement ce qu'il faut ici : les
+        # tests unitaires n'importent qu'une partie du code (catalog, devices,
+        # scenes, parsers), donc une faute de frappe dans mdns.js, server.js ou
+        # androidtv.js ne se verrait qu'au démarrage du conteneur sur le NAS.
+        run: |
+          shopt -s nullglob
+          fichiers=(src/*.js)
+          if [ ${#fichiers[@]} -eq 0 ]; then
+            echo "Aucun fichier .js dans server/src/ — arborescence inattendue." >&2
+            exit 1
+          fi
+          for fichier in "${fichiers[@]}"; do
+            echo "→ $fichier"
+            node --check "$fichier"
+          done
+          echo "${#fichiers[@]} fichier(s) syntaxiquement valides."
+
+      - name: Lancer les tests unitaires
+        # `npm test` = `node --test`, l'exécuteur de tests natif de Node. Aucune
+        # dépendance de développement à installer, donc rien à maintenir.
+        run: npm test

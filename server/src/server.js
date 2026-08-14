@@ -20,6 +20,7 @@ import {
 import { discover } from './discovery.js';
 import { publicCatalog } from './catalog.js';
 import { supportedTypes } from './drivers.js';
+import { startMdns } from './mdns.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -250,13 +251,26 @@ app.get('/manifest.webmanifest', (req, res) => {
 
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
+// Annonce mDNS : démarrée seulement une fois le port réellement écouté, pour
+// ne jamais publier une adresse qui n'accepte pas encore de connexion.
+// startMdns() ne lève jamais et renvoie null si l'annonce est impossible
+// (5353 occupé, réseau sans multicast) : l'app iOS a un repli par balayage du
+// sous-réseau, un serveur qui refuserait de démarrer pour ça serait absurde.
+let mdns = null;
+
 const server = app.listen(config.port, () => {
   console.log(`${config.brandName} à l'écoute sur http://0.0.0.0:${config.port}`);
+  mdns = startMdns({ port: config.port, name: config.brandName });
 });
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
     console.log(`\n[deck] ${sig} reçu, arrêt…`);
+    // Avant de fermer : le « goodbye » mDNS retire le serveur des listes des
+    // clients tout de suite, sinon l'app propose pendant des minutes un
+    // serveur éteint. stop() est idempotent et ne lève pas.
+    mdns?.stop();
+    mdns = null;
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref();
   });

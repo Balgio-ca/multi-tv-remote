@@ -1,0 +1,168 @@
+# Construction et publication de l'image Docker du serveur sur GHCR
+# (GitHub Container Registry), en MULTI-ARCHITECTURE.
+#
+# Pourquoi le multi-architecture n'est pas un luxe : les NAS grand public se
+# partagent entre deux familles de processeurs incompatibles.
+#   • linux/amd64 — Intel/AMD : UGREEN DXP, Synology « + », QNAP TS-x53,
+#     mini-PC, vieux PC recyclé en serveur.
+#   • linux/arm64 — ARM : Synology DS220j/DS223, Raspberry Pi 4/5, plusieurs
+#     QNAP et boîtiers ARM.
+# Une image construite pour une seule famille démarre chez son auteur et
+# échoue chez tout le monde d'autre avec un « exec format error » que personne
+# ne sait diagnostiquer. On publie donc un index d'images (manifest list) :
+# `docker pull` choisit tout seul la bonne variante.
+#
+# Aucun secret à configurer par l'utilisateur : l'authentification se fait avec
+# le GITHUB_TOKEN fourni automatiquement à chaque exécution — c'est la raison
+# du bloc « permissions: packages: write » plus bas.
+
+name: Publier l'image Docker
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      # Publications versionnées : v1.0.0, v1.2.3…
+      - 'v*'
+    # NOTE : volontairement AUCUN filtre « paths » ici, contrairement à ci.yml.
+    # Un filtre de chemins s'applique à tout l'événement push, y compris aux
+    # pushs de tags — or un tag n'a pas de « fichiers modifiés » exploitables,
+    # et la publication d'une version serait alors ignorée sans un mot. Mieux
+    # vaut reconstruire parfois pour rien (le cache rend ça très rapide) que de
+    # ne pas publier une release.
+  # Bouton « Run workflow » : reconstruire à la demande sans pousser de commit.
+  workflow_dispatch:
+
+permissions:
+  # Lire le code…
+  contents: read
+  # …et écrire dans le registre de paquets du dépôt. C'est ce qui rend le
+  # GITHUB_TOKEN suffisant : rien à créer dans les « Secrets » du dépôt.
+  packages: write
+
+# On ne cancelle PAS une publication en cours (cancel-in-progress: false) :
+# interrompre un push de manifeste multi-arch peut laisser un index incomplet
+# dans le registre. Les exécutions s'enchaînent au lieu de se marcher dessus.
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Nom complet de l'image, en MINUSCULES. On ne peut pas se contenter de
+  # ${{ github.repository }} : il vaut « Balgio-ca/multi-tv-remote » et GHCR
+  # refuse les majuscules dans un nom d'image.
+  IMAGE: ghcr.io/balgio-ca/multi-tv-remote
+
+jobs:
+  publier:
+    name: Construire et publier (amd64 + arm64)
+    runs-on: ubuntu-latest
+    # La construction arm64 passe par l'émulation : elle est nettement plus
+    # lente qu'amd64. 60 minutes laissent de la marge même sans cache.
+    timeout-minutes: 60
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer l'émulation QEMU
+        # Le runner GitHub est en amd64. QEMU (enregistré via binfmt_misc) lui
+        # permet d'exécuter les binaires arm64 nécessaires pendant le build —
+        # concrètement : `apk add android-tools` et `npm install` tournent en
+        # émulation pour la variante ARM. C'est lent, mais ça évite d'avoir à
+        # gérer un runner ARM dédié.
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: linux/amd64,linux/arm64
+
+      - name: Préparer Buildx
+        # Le constructeur par défaut de Docker ne sait pas produire un index
+        # multi-architecture. Buildx (pilote docker-container) sait construire
+        # les deux variantes et les publier sous un seul et même tag.
+        uses: docker/setup-buildx-action@v3
+
+      - name: S'authentifier auprès de GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          # github.actor = la personne (ou le bot) à l'origine de l'exécution.
+          username: ${{ github.actor }}
+          # Jeton éphémère généré pour cette exécution, valable uniquement grâce
+          # au « packages: write » déclaré plus haut. Rien à configurer.
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Calculer les tags et les métadonnées
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          # Ce que ces règles produisent concrètement :
+          #   push sur main   →  :latest  et  :sha-1a2b3c4
+          #   tag v1.4.0      →  :1.4.0, :1.4, :latest  et  :sha-1a2b3c4
+          # Le tag de commit court permet de revenir précisément à une version
+          # antérieure depuis Portainer, sans avoir à créer un tag Git.
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+          # Étiquettes OCI : elles alimentent la page du paquet sur GitHub et
+          # permettent de retrouver le commit exact d'où sort une image.
+          labels: |
+            org.opencontainers.image.title=Multi TV Remote
+            org.opencontainers.image.description=Télécommande web auto-hébergée pour plusieurs TV Android TV / Google TV et Fire TV, groupées par pièce.
+            org.opencontainers.image.licenses=NOASSERTION
+
+      - name: Construire et publier
+        uses: docker/build-push-action@v6
+        with:
+          # Contexte limité à server/ : c'est là que vivent le Dockerfile, src/
+          # et public/. Le reste du dépôt (notamment ios/, qui pèse) n'est même
+          # pas envoyé au moteur de build.
+          context: ./server
+          file: ./server/Dockerfile
+          # Les deux familles de NAS, en une seule publication.
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Cache de couches hébergé par GitHub Actions. Sans lui, chaque
+          # exécution réinstallerait android-tools (le paquet Alpine qui fournit
+          # adb, indispensable au mute fiable) et les dépendances npm pour les
+          # DEUX architectures, dont arm64 en émulation. Avec, une
+          # reconstruction qui ne touche que src/ ne refait que la dernière
+          # couche.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # Sans ce réglage, Buildx joint des attestations de provenance à
+          # l'index. Elles apparaissent comme des entrées « unknown/unknown »
+          # dans la liste des paquets GitHub et déroutent certaines interfaces
+          # de NAS. On veut un index qui contient exactement deux entrées :
+          # amd64 et arm64.
+          provenance: false
+
+      - name: Récapituler la publication
+        # Ce récapitulatif s'affiche sur la page de résumé de l'exécution : de
+        # quoi copier-coller la bonne ligne dans Portainer sans chercher.
+        run: |
+          {
+            echo "### Image publiée"
+            echo
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+            echo
+            echo "Architectures : \`linux/amd64\` et \`linux/arm64\`."
+            echo
+            echo "Sur le NAS :"
+            echo
+            echo '```'
+            echo "docker pull ${{ env.IMAGE }}:latest"
+            echo '```'
+            echo
+            echo "> À la toute première publication, le paquet est **privé**."
+            echo "> Pour que le NAS puisse le récupérer sans identifiants :"
+            echo "> page du dépôt → *Packages* → *multi-tv-remote* → *Package settings*"
+            echo "> → *Change visibility* → **Public**."
+          } >> "$GITHUB_STEP_SUMMARY"
